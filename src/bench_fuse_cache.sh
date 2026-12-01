@@ -12,7 +12,7 @@ LOG="$SCRIPT_DIR/../logs/operation.log"
 FUSE_PROGRAM=""
 FUSE_MOUNTPOINT=""
 MEDIA_A=""
-IO_ITERATION=5
+IO_ITERATION=1
 
 while getopts ":p:m:a:n:h" opt; do
     case "$opt" in 
@@ -53,17 +53,24 @@ fi
 # ----------------------------------
 measure_latency() {
     local path="$1"
-    local start end
+    local total_ns
+    local total_ms average_ms
 
+    local start end
     start=$(date +%s%N)
-    for ((i = 0; i<$IO_ITERATION; i++)); do
+    for ((i = 1; i<=$IO_ITERATION; i++)); do
         cat "$path" > /dev/null
     done
     end=$(date +%s%N)
 
-    local total_ms=$(( (end-start) / 1000000 ))
-    local average_ms=$(awk "BEGIN {
-        printf \"%.2f\", $total_ms / $IO_ITERATION
+    total_ns=$(( end-start ))
+
+    total_ms=$(awk "BEGIN {
+        printf \"%.2f\", $total_ns / 1000000
+    }")
+
+    average_ms=$(awk "BEGIN {
+        printf \"%.2f\", $total_ns / $IO_ITERATION / 1000000
     }")
 
     echo "Total latency (ms): ${total_ms} ms"
