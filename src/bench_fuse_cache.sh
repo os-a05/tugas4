@@ -12,7 +12,7 @@ LOG="$SCRIPT_DIR/../logs/operation.log"
 FUSE_PROGRAM=""
 FUSE_MOUNTPOINT=""
 MEDIA_A=""
-IO_ITERATION=1
+IO_ITERATION=5
 
 while getopts ":p:m:a:n:h" opt; do
     case "$opt" in 
