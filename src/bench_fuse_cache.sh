@@ -1,194 +1,145 @@
 #!/usr/bin/env bash
-set -euo pipefail
+
+set -e
 
 usage() {
-    printf 'Usage: %s MEDIA_A_DIRECTORY [REPETITIONS]\n' "$0" >&2
-    exit 2
-}
-
-[[ $# -ge 1 && $# -le 2 ]] || usage
-
-media_dir=$1
-repetitions=${2:-5}
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-fuse_program=${MINI_FUSE_PROGRAM:-"$script_dir/mini_fuse"}
-
-[[ -d "$media_dir" && -w "$media_dir" ]] || {
-    printf 'Media A directory must exist and be writable: %s\n' "$media_dir" >&2
-    exit 1
-}
-[[ "$repetitions" =~ ^[1-9][0-9]*$ ]] || {
-    printf 'Repetitions must be a positive integer\n' >&2
-    exit 2
-}
-[[ -x "$fuse_program" ]] || {
-    printf 'FUSE program not found or not executable: %s\n' "$fuse_program" >&2
+    echo "Cara Pemakaian: $0 -p <program_fuse> -m <mountpoint_fuse> -a <dir_media_a> -n <iterasi_io>";
     exit 1
 }
 
-media_dir=$(cd -- "$media_dir" && pwd)
-result_dir=$(mktemp -d "$media_dir/fuse-cache-bench.XXXXXX")
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/fuse-cache-bench.XXXXXX")
-mount_pid=
-mount_path=
-unmount_command=
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG="$SCRIPT_DIR/../logs/operation.log"
+FUSE_PROGRAM=""
+FUSE_MOUNTPOINT=""
+MEDIA_A=""
+IO_ITERATION=1
 
-cleanup() {
-    if [[ -n "$mount_pid" ]]; then
-        if [[ -n "$mount_path" ]] && mountpoint -q "$mount_path"; then
-            unmount_mount 2>/dev/null || true
-        fi
-        kill "$mount_pid" 2>/dev/null || true
-        wait "$mount_pid" 2>/dev/null || true
-    fi
-    rm -rf -- "$work_dir"
-}
-trap cleanup EXIT
+while getopts ":p:m:a:n:h" opt; do
+    case "$opt" in 
+        p) FUSE_PROGRAM="$OPTARG" ;;
+        m) FUSE_MOUNTPOINT="$OPTARG" ;;
+        a) MEDIA_A="$OPTARG" ;;
+        n) IO_ITERATION="$OPTARG" ;;
+        h) usage ;;
+        :) echo "Error: Opsi $OPTARG membutuhkan argumen";
+           usage ;;
+        \?) echo "Error: Opsi $OPTARG tidak dikenali";
+            usage;;
+    esac
+done
 
-if command -v fusermount3 >/dev/null 2>&1; then
-    unmount_command=$(command -v fusermount3)
-elif command -v fusermount >/dev/null 2>&1; then
-    unmount_command=$(command -v fusermount)
-else
-    unmount_command=umount
+if [ -z "$FUSE_PROGRAM" ] || [ -z "$FUSE_MOUNTPOINT" ] || [ -z "$MEDIA_A" ]; then
+    echo "Error: opsi -p, -m, dan -a harus diisi";
+    usage
 fi
 
-unmount_mount() {
-    if [[ "$unmount_command" == "umount" ]]; then
-        "$unmount_command" "$mount_path"
-    else
-        "$unmount_command" -u "$mount_path"
-    fi
+if [ ! -f "$FUSE_PROGRAM" ]; then
+    echo "Error: Program FUSE tidak ditemukan";
+    exit 1
+fi
+
+if [ ! -d "$FUSE_MOUNTPOINT" ]; then
+    echo "Error: Direktori untuk memasang FUSE tidak ditemukan";
+    exit 1
+fi
+
+if ! [[ "$IO_ITERATION" =~ ^[0-9]+$ ]] || [ "$IO_ITERATION" -lt 1 ]; then
+    echo "Error: nilai -n harus bilangan bulat positif (diberikan: '$IO_ITERATION').";
+    exit 1
+fi
+
+# ----------------------------------
+# Penyiapan File untuk I/O Operation
+# ----------------------------------
+measure_latency() {
+    local path="$1"
+    local start end
+
+    start=$(date +%s%N)
+    for ((i = 0; i<$IO_ITERATION; i++)); do
+        cat "$path" > /dev/null
+    done
+    end=$(date +%s%N)
+
+    local total_ms=$(( (end-start) / 1000000 ))
+    local average_ms=$(awk "BEGIN {
+        printf \"%.2f\", $total_ms / $IO_ITERATION
+    }")
+
+    echo "Total latency (ms): ${total_ms} ms"
+    echo "Average latency (ms): ${average_ms} ms"
 }
 
-start_mount() {
-    local mode=$1
-    local log_file=$2
-    mount_path="$work_dir/$mode"
-    mkdir -p "$mount_path"
-    "$fuse_program" --cache "$mode" "$mount_path" -f >"$log_file" 2>&1 &
-    mount_pid=$!
+count_callback() {
+    local total_callback=$(grep -c "CALLBACK read path=$2 " "$1" || true)
+    echo "Total callback .read: $total_callback kali dari $IO_ITERATION kali iterasi operasi I/O"
+}
 
-    for _ in {1..100}; do
-        if mountpoint -q "$mount_path"; then
-            return 0
-        fi
-        if ! kill -0 "$mount_pid" 2>/dev/null; then
-            printf 'FUSE mount failed; see %s\n' "$log_file" >&2
-            return 1
-        fi
+
+# -----------------------
+# Melakukan I/O pada FUSE
+# -----------------------
+io_benchmark_fuse() {
+    local mode="$1"
+
+    mkdir -p "$(dirname "$LOG")"
+    : > "$LOG"
+
+    "$FUSE_PROGRAM" --cache "$mode" "$FUSE_MOUNTPOINT" -f >> "$LOG" 2>&1 &
+    local pid="$!"
+    
+    for _ in $(seq 1 50); do
+        mountpoint -q "$FUSE_MOUNTPOINT" && break
         sleep 0.1
     done
-    printf 'Timed out waiting for FUSE mount; see %s\n' "$log_file" >&2
-    return 1
+    mountpoint -q "$FUSE_MOUNTPOINT" || { echo "Error: mount gagal"; exit 1; }
+
+    mkdir -p "$MEDIA_A"
+    for f in hello.txt random.bin; do
+        [ -f "$MEDIA_A/$f" ] || cp "$FUSE_MOUNTPOINT/$f" "$MEDIA_A/$f"  
+    done
+
+    : > "$LOG"
+
+    # File hello.txt
+    echo "File: hello.txt"
+    measure_latency $FUSE_MOUNTPOINT/hello.txt
+    count_callback $LOG "/hello.txt"
+
+    echo
+
+    # File random.bin
+    echo "File: random.bin"
+    measure_latency $FUSE_MOUNTPOINT/random.bin
+    count_callback $LOG "/random.bin"
+
+    fusermount -u "$FUSE_MOUNTPOINT"
+    wait "$pid" 2>/dev/null || true
 }
 
-stop_mount() {
-    unmount_mount
-    wait "$mount_pid" || true
-    mount_pid=
-    mount_path=
-}
 
-run_reads() {
-    local label=$1
-    local file_path=$2
-    local timing_file=$3
-    local repetition
-    local start_ns
-    local end_ns
-
-    : > "$timing_file"
-    for ((repetition = 0; repetition < repetitions; repetition++)); do
-        start_ns=$(date +%s%N)
-        cat -- "$file_path" >/dev/null
-        end_ns=$(date +%s%N)
-        printf '%s\t%s\n' "$label" "$((end_ns - start_ns))" >> "$timing_file"
+# --------------------------
+# Melakukan I/O pada Media A
+# --------------------------
+io_benchmark_media_a() {
+    for f in hello.txt random.bin; do
+        echo "File: $f"
+        measure_latency "$MEDIA_A/$f"
+        echo
     done
 }
 
-print_wall_summary() {
-    local label=$1
-    local timing_file=$2
-    awk -F '\t' -v label="$label" '
-        { total += $2; count++ }
-        END {
-            if (count > 0) {
-                printf "  %-22s wall avg: %.3f ms (%d reads)\n",
-                       label, total / count / 1000000, count
-            }
-        }
-    ' "$timing_file"
-}
 
-print_callback_summary() {
-    local log_file=$1
-    local file_path=$2
-    local skip_lines=$3
-    awk -v wanted="$file_path" -v skip_lines="$skip_lines" '
-        NR <= skip_lines { next }
-        $1 == "CALLBACK" && $2 == "read" {
-            path = ""
-            latency = ""
-            for (i = 3; i <= NF; i++) {
-                if ($i ~ /^path=/) {
-                    path = substr($i, 6)
-                } else if ($i ~ /^latency_ns=/) {
-                    latency = substr($i, 12)
-                }
-            }
-            if (path == wanted && latency ~ /^[0-9]+$/) {
-                total += latency
-                count++
-            }
-        }
-        END {
-            if (count > 0) {
-                printf "  %-22s .read callbacks: %d, avg callback latency: %.0f ns\n",
-                       wanted, count, total / count
-            } else {
-                printf "  %-22s .read callbacks: 0, avg callback latency: n/a\n",
-                       wanted
-            }
-        }
-    ' "$log_file"
-}
+# ------------------
+# Memulai Eksperimen
+# ------------------
+echo "========== DIRECT IO =========="
+io_benchmark_fuse direct_io
 
-benchmark_fuse_mode() {
-    local mode=$1
-    local log_file="$result_dir/$mode.log"
-    local hello_timing="$result_dir/${mode}_hello.tsv"
-    local random_timing="$result_dir/${mode}_random.tsv"
-    local callback_baseline
+echo
+echo "========== KERNEL CACHE =========="
+io_benchmark_fuse kernel_cache
 
-    start_mount "$mode" "$log_file"
-    if [[ ! -f "$result_dir/hello.txt" ]]; then
-        cp -- "$mount_path/hello.txt" "$result_dir/hello.txt"
-        cp -- "$mount_path/random.bin" "$result_dir/random.bin"
-    fi
-
-    callback_baseline=$(wc -l < "$log_file")
-    run_reads "$mode hello.txt" "$mount_path/hello.txt" "$hello_timing"
-    run_reads "$mode random.bin" "$mount_path/random.bin" "$random_timing"
-    stop_mount
-
-    printf '\n[%s]\n' "$mode"
-    print_callback_summary "$log_file" /hello.txt "$callback_baseline"
-    print_callback_summary "$log_file" /random.bin "$callback_baseline"
-    print_wall_summary "$mode hello.txt" "$hello_timing"
-    print_wall_summary "$mode random.bin" "$random_timing"
-}
-
-benchmark_plain_file() {
-    local source_name=$1
-    local timing_file="$result_dir/plain_${source_name}.tsv"
-
-    run_reads "Media A $source_name" "$result_dir/$source_name" "$timing_file"
-    print_wall_summary "Media A $source_name" "$timing_file"
-}
-
-printf 'Media A copies and callback logs: %s\n' "$result_dir"
-benchmark_fuse_mode direct_io
-benchmark_plain_file hello.txt
-benchmark_plain_file random.bin
-benchmark_fuse_mode kernel_cache
+echo
+echo "========== MEDIA A =========="
+io_benchmark_media_a
